@@ -339,3 +339,145 @@ test("proof-only SPV can recover liveness without claiming chain sync or erasing
   await alerts.flush(now);
   assert.match(sent[3].text, /event: RECOVERED[\s\S]*\nstate: synced\n/);
 });
+
+test("per-service TOML accepts partial overrides for HTTP and SPV and rejects invalid fields", t => {
+  const path = join(directory(t), "monitor.toml");
+  const prefix = `[[groups.probes.services]]
+kind = "spv"
+network = "testnet"
+url = "https://example.com"
+`;
+  const suffix = `[[groups.probes.services]]
+kind = "http"
+id = "health"
+label = "Health"
+url = "https://example.com/health"
+alerts = { enabled = false }
+`;
+  writeFileSync(path, prefix + "alerts = { availability = false, lag_blocks = 6, lag_seconds = 600, recovery_checks = 4 }\n" + suffix);
+  const cfg = loadConfig(path);
+  assert.deepEqual(cfg.endpoints.testnet3.get("spv").alerts, {
+    availability: false, lagBlocks: 6, lagSeconds: 600, recoveryChecks: 4,
+  });
+  assert.deepEqual(cfg.unscoped.get("http:health").alerts, { enabled: false });
+  for (const entry of [
+    ["alerts = false", /\.alerts/],
+    ['alerts = { sync_lag = "false" }', /\.alerts\.sync_lag/],
+    ["alerts = { sync_lag_enabled = false }", /\.alerts/],
+    ["alerts = { lag_blocks = 1 }", /\.alerts\.lag_blocks/],
+    ["alerts = { lag_seconds = 86401 }", /\.alerts\.lag_seconds/],
+    ["alerts = { failure_checks = 0 }", /\.alerts\.failure_checks/],
+    ["alerts = { recovery_checks = 1.5 }", /\.alerts\.recovery_checks/],
+  ]) {
+    writeFileSync(path, prefix + entry[0]);
+    assert.throws(() => loadConfig(path), entry[1]);
+  }
+});
+
+test("muting lag still permits a reachability open/recovery; muting availability waits for verified sync", async t => {
+  const sent = [];
+  const overrides = new Map([
+    ["availability-only", { syncLag: false, failureChecks: 1, recoveryChecks: 1 }],
+    ["lag-only", { availability: false, failureChecks: 1, lagSeconds: 1, recoveryChecks: 1 }],
+    ["all-muted", { enabled: false, failureChecks: 1, lagSeconds: 1 }],
+  ]);
+  const alerts = new EmailAlerts(join(directory(t), "history"), config,
+    async (_config, mail) => { sent.push(mail); return { ok: true }; }, 45_000, overrides);
+  const poll = (at, state, available, gap) => alerts.observe([...overrides.keys()]
+    .map(id => ({ ...service(state, available, gap), id })), at);
+  poll(1000, "offline", false);
+  poll(2000, "syncing", true, 7);
+  poll(3000, "syncing", true, 7);
+  poll(4000, "offline", false);
+  poll(5000, "degraded", false);
+  poll(6000, "syncing", true);
+  await alerts.flush(6000);
+  assert.deepEqual(sent.map(x => x.subject), [
+    "[Monitor Alert] OPEN availability-only", "[Monitor Alert] RECOVERED availability-only",
+    "[Monitor Alert] OPEN lag-only", "[Monitor Alert] OPEN availability-only",
+    "[Monitor Alert] CHANGED availability-only", "[Monitor Alert] RECOVERED availability-only",
+  ]);
+  assert.match(sent[1].text, /\nstate: online\n/);
+  assert.match(sent[1].text, /\nprobe_state: syncing\n/);
+  assert.match(sent[2].text, /\nstate: reachable-but-lagging\n/);
+  poll(7000, "synced", true, 1);
+  await alerts.flush(7000);
+  assert.equal(sent.length, 6, "one verified recovery sample is insufficient");
+  poll(8000, "synced", true, 0);
+  await alerts.flush(8000);
+  assert.equal(sent[6].subject, "[Monitor Alert] RECOVERED lag-only");
+});
+
+test("enabling a different threshold does not reuse old streaks; another service still inherits defaults", async t => {
+  const db = join(directory(t), "history");
+  const sent = [];
+  const send = async (_config, mail) => { sent.push(mail); return { ok: true }; };
+  let alerts = new EmailAlerts(db, { ...config, lagSeconds: 1 }, send);
+  const pair = (at, gap) => alerts.observe([service("syncing", true, gap),
+    { ...service("syncing", true, gap), id: "other" }], at);
+  pair(1000, 2);
+  pair(2000, 2);
+  alerts = new EmailAlerts(db, { ...config, lagSeconds: 1 }, send, 45_000,
+    new Map([["mainnet-ckbadger", { lagBlocks: 5, lagSeconds: 3 }]]));
+  pair(3000, 5);
+  await alerts.flush(3000);
+  assert.deepEqual(sent.map(x => x.subject), ["[Monitor Alert] OPEN other"]);
+  pair(4000, 5);
+  pair(5000, 5);
+  await alerts.flush(5000);
+  assert.equal(sent.length, 1);
+  pair(6000, 5);
+  await alerts.flush(6000);
+  assert.deepEqual(sent.map(x => x.subject), ["[Monitor Alert] OPEN other", "[Monitor Alert] OPEN mainnet-ckbadger"]);
+});
+
+test("muting an existing class cancels unsent incident messages without a fake recovery", async t => {
+  const db = join(directory(t), "history");
+  const sent = [];
+  const send = async (_config, mail) => { sent.push(mail); return { ok: true }; };
+  const global = { ...config, failureChecks: 1, lagSeconds: 1 };
+  let alerts = new EmailAlerts(db, global, send);
+  alerts.observe([service("syncing", true, 2)], 1000);
+  alerts.observe([service("syncing", true, 2)], 2000); // OPEN remains queued.
+  alerts.observe([service("offline", false)], 3000); // CHANGED queued behind that OPEN.
+  alerts = new EmailAlerts(db, global, send, 45_000, new Map([["mainnet-ckbadger", { syncLag: false }]]));
+  await alerts.flush(3000);
+  assert.deepEqual(sent, []);
+  alerts.observe([service("offline", false)], 4000);
+  await alerts.flush(4000);
+  assert.deepEqual(sent.map(x => x.subject), ["[Monitor Alert] OPEN mainnet-ckbadger"]);
+  assert.match(sent[0].text, /\nstate: offline\n/);
+});
+
+test("live monitor applies service-wide mute without changing observed availability", async t => {
+  const dir = directory(t);
+  const server = createServer((_request, response) => response.writeHead(503).end());
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const cfgPath = join(dir, "monitor.toml");
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const serviceConfig = (id, alerts) => `[[groups.services.services]]
+kind = "http"
+id = "${id}"
+url = "${origin}/"
+label = "${id}"
+${alerts}
+`;
+  writeFileSync(cfgPath, serviceConfig("muted", "alerts = { enabled = false, failure_checks = 1 }") +
+    serviceConfig("live", "alerts = { failure_checks = 1 }"));
+  const cfg = loadConfig(cfgPath);
+  cfg.emailAlerts = config; // Global failure threshold is 3.
+  const sent = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    sent.push(JSON.parse(init.body));
+    return Response.json({ success: true, result: { queued: [config.to] } });
+  });
+  const monitor = new Monitor(cfg, new HistoryStore(cfg.historyPath));
+  await monitor.poll();
+  assert.deepEqual(monitor.snapshot.services.map(x => [x.id, x.probeAvailable, x.availability.windows[0].available]), [
+    ["service-http:muted", false, 0], ["service-http:live", false, 0],
+  ]);
+  assert.ok(monitor.snapshot.services.every(x => !Object.hasOwn(x, "alerts")));
+  assert.deepEqual(sent.map(x => x.subject), ["[Monitor Alert] OPEN service-http:live"]);
+});

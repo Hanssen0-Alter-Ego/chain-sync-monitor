@@ -34,7 +34,8 @@ export class Monitor {
     ];
     if (config.emailAlerts) {
       const maxSampleGapMs = Math.max(config.intervalSeconds * 1.5, config.timeoutSeconds * 2) * 1000;
-      this.alerts = new EmailAlerts(config.historyPath, config.emailAlerts, undefined, maxSampleGapMs);
+      this.alerts = new EmailAlerts(config.historyPath, config.emailAlerts, undefined, maxSampleGapMs,
+        new Map(this.probes.flatMap(({ id, endpoint }) => endpoint.alerts ? [[id, endpoint.alerts] as const] : [])));
     }
     this.record(new Map());
     this.snapshot = this.build(null, []);

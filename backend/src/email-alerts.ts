@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type { Service } from "../../shared/status.js";
-import { record, type EmailAlertsConfig } from "./config.js";
+import { record, type AlertOverrides, type AlertThresholds, type EmailAlertsConfig } from "./config.js";
 import { measuredSyncGap, sampleSync, syncPolicy } from "./sync-alerts.js";
 
 const retryDelays = [30_000, 120_000, 600_000] as const;
@@ -13,7 +13,7 @@ type EventRow = { id: string; subject: string; text: string; attempts: number };
 type ServiceState = {
   incident: string | null; confirmed: Fault | null; first_bad: number | null;
   candidate: Sample; since: number; samples: number; last_seen: number | null;
-  lag: number | null; lag_at: number | null;
+  lag: number | null; lag_at: number | null; policy_key: string | null;
 };
 type Delivery = { ok: true } | { ok: false; retry: boolean; reason: string };
 
@@ -49,10 +49,18 @@ export async function sendCloudflareEmail(
   }
 }
 
-function observation(service: Service, config: EmailAlertsConfig, previouslyMeasuredLag: boolean): Sample {
-  if (service.state === "offline" || service.state === "degraded") return service.state;
+type AlertPolicy = AlertThresholds & { availability: boolean; syncLag: boolean };
+type AlertClass = "availability" | "syncLag";
+
+function faultClass(fault: string | null): AlertClass {
+  return fault === "reachable-but-lagging" ? "syncLag" : "availability";
+}
+
+function observation(service: Service, policy: AlertPolicy, previouslyMeasuredLag: boolean): Sample {
+  if (service.state === "offline" || service.state === "degraded") return policy.availability ? service.state : null;
   if (!service.probeAvailable || !["synced", "online", "syncing"].includes(service.state)) return null;
-  return sampleSync(service, config.lagBlocks, previouslyMeasuredLag);
+  if (!policy.syncLag) return "healthy";
+  return sampleSync(service, policy.lagBlocks, previouslyMeasuredLag);
 }
 
 function reason(state: string, service: Service) {
@@ -108,8 +116,11 @@ function initialize(db: DatabaseSync) {
   if (legacy) db.exec("ALTER TABLE email_alert_state RENAME TO email_alert_state_legacy");
   db.exec(`CREATE TABLE IF NOT EXISTS email_alert_state (
     service TEXT PRIMARY KEY, incident TEXT, confirmed TEXT, first_bad INTEGER,
-    candidate TEXT, since INTEGER NOT NULL, samples INTEGER NOT NULL, last_seen INTEGER, lag INTEGER, lag_at INTEGER
+    candidate TEXT, since INTEGER NOT NULL, samples INTEGER NOT NULL, last_seen INTEGER, lag INTEGER, lag_at INTEGER, policy_key TEXT
   ) STRICT`);
+  if (!db.prepare("PRAGMA table_info(email_alert_state)").all().some(col => col.name === "policy_key")) {
+    db.exec("ALTER TABLE email_alert_state ADD COLUMN policy_key TEXT");
+  }
   if (legacy) {
     // Old streaks did not distinguish fault types or verify recovery. Keep active incidents
     // and recover the last confirmed fault from their OPEN event when it is still retained.
@@ -134,7 +145,51 @@ export class EmailAlerts {
     private readonly config: EmailAlertsConfig,
     private readonly send = sendCloudflareEmail,
     private readonly maxSampleGapMs = 45_000,
+    private readonly overrides: ReadonlyMap<string, AlertOverrides> = new Map(),
   ) {}
+
+  private policy(id: string): AlertPolicy {
+    const local = this.overrides.get(id);
+    const enabled = local?.enabled !== false;
+    return {
+      availability: enabled && local?.availability !== false,
+      syncLag: enabled && local?.syncLag !== false,
+      failureChecks: local?.failureChecks ?? this.config.failureChecks,
+      recoveryChecks: local?.recoveryChecks ?? this.config.recoveryChecks,
+      lagBlocks: local?.lagBlocks ?? this.config.lagBlocks,
+      lagSeconds: local?.lagSeconds ?? this.config.lagSeconds,
+    };
+  }
+
+  private discardMuted(db: DatabaseSync) {
+    for (const id of this.overrides.keys()) {
+      const policy = this.policy(id);
+      if (policy.availability && policy.syncLag) continue;
+      const state = db.prepare("SELECT incident, confirmed FROM email_alert_state WHERE service = ?")
+        .get(id) as Pick<ServiceState, "incident" | "confirmed"> | undefined;
+      const mutedIncident = state?.incident && !policy[faultClass(state.confirmed)] ? state.incident : undefined;
+      if (mutedIncident || (!policy.availability && !policy.syncLag)) {
+        db.prepare("DELETE FROM email_alert_state WHERE service = ?").run(id);
+      }
+      const pending = db.prepare("SELECT id, text FROM email_alert_outbox WHERE service = ? AND finished IS NULL")
+        .all(id) as Pick<EventRow, "id" | "text">[];
+      const discardIncidents = new Set(mutedIncident ? [mutedIncident] : []);
+      const incident = (row: Pick<EventRow, "id">) => row.id.split(":", 1)[0];
+      const muted = (row: Pick<EventRow, "id" | "text">) => {
+        const field = row.id.endsWith(":recovered") ? "previous_state" : "state";
+        const meta = row.text.split("\n\n", 1)[0];
+        const fault = meta.split("\n").find(line => line.startsWith(field + ": "))?.slice(field.length + 2) ?? null;
+        return !policy[faultClass(fault)];
+      };
+      // If its opening was never sent, do not deliver later changes or recovery in isolation.
+      for (const row of pending) if (row.id.endsWith(":open") && muted(row)) discardIncidents.add(incident(row));
+      const remove = db.prepare("DELETE FROM email_alert_outbox WHERE id = ?");
+      for (const row of pending) if (discardIncidents.has(incident(row)) || muted(row)) remove.run(row.id);
+      if (state?.incident && discardIncidents.has(state.incident)) {
+        db.prepare("DELETE FROM email_alert_state WHERE service = ?").run(id);
+      }
+    }
+  }
 
   private withDb<T>(operation: (db: DatabaseSync) => T) {
     const db = new DatabaseSync(this.dbPath);
@@ -142,6 +197,9 @@ export class EmailAlerts {
       db.exec("PRAGMA busy_timeout = 1000;");
       if (!this.initialized) {
         initialize(db);
+        db.exec("BEGIN IMMEDIATE");
+        this.discardMuted(db);
+        db.exec("COMMIT;");
         this.initialized = true;
       }
       return operation(db);
@@ -154,20 +212,24 @@ export class EmailAlerts {
       db.exec("BEGIN IMMEDIATE;");
       const read = db.prepare("SELECT * FROM email_alert_state WHERE service = ?");
       const save = db.prepare(`INSERT OR REPLACE INTO email_alert_state
-        (service, incident, confirmed, first_bad, candidate, since, samples, last_seen, lag, lag_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+        (service, incident, confirmed, first_bad, candidate, since, samples, last_seen, lag, lag_at, policy_key)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
       const clear = db.prepare("DELETE FROM email_alert_state WHERE service = ?");
       const enqueue = db.prepare("INSERT INTO email_alert_outbox (id, service, subject, text, created, next_try) VALUES (?, ?, ?, ?, ?, ?)");
       for (const service of services) {
+        const policy = this.policy(service.id);
+        if (!policy.availability && !policy.syncLag) continue;
+        const key = JSON.stringify(policy);
         const last = read.get(service.id) as ServiceState | undefined;
-        if (now === last?.last_seen) continue;
-        const sample = observation(service, this.config, last?.lag_at != null);
+        const policyChanged = last?.policy_key == null ? this.overrides.has(service.id) : last.policy_key !== key;
+        if (!policyChanged && now === last?.last_seen) continue;
+        const sample = observation(service, policy, last?.lag_at != null);
         let incident = last?.incident ?? null, confirmed = last?.confirmed ?? null;
         if (!incident && (!sample || sample === "healthy")) {
           if (last) clear.run(service.id);
           continue;
         }
-        const timely = last && last.last_seen !== null && now > last.last_seen && now - last.last_seen <= this.maxSampleGapMs;
+        const timely = !policyChanged && last && last.last_seen !== null && now > last.last_seen && now - last.last_seen <= this.maxSampleGapMs;
         const same = timely && last.candidate === sample;
         // Preserve OPEN on consecutive failures even if HTTP failure and transport failure alternate.
         const continuingFailure = timely && !incident && (sample === "offline" || sample === "degraded")
@@ -176,10 +238,10 @@ export class EmailAlerts {
         const samples = same || continuingFailure ? last.samples + 1 : 1;
         const firstBad = incident || continuingFailure ? last?.first_bad ?? since : since;
         const recovering = sample === "healthy";
-        const verifiedSync = measuredSyncGap(service) !== undefined;
-        const checks = recovering ? Math.max(verifiedSync ? 2 : 1, this.config.recoveryChecks)
-          : this.config.failureChecks;
-        const sustained = sample !== "reachable-but-lagging" || (samples >= 2 && now - since >= this.config.lagSeconds * 1000);
+        const verifiedSync = policy.syncLag && measuredSyncGap(service) !== undefined;
+        const checks = recovering ? Math.max(verifiedSync ? 2 : 1, policy.recoveryChecks)
+          : policy.failureChecks;
+        const sustained = sample !== "reachable-but-lagging" || (samples >= 2 && now - since >= policy.lagSeconds * 1000);
         if (sample && sample !== confirmed && samples >= checks && sustained) {
           // With an expired legacy OPEN, confirming offline/degraded establishes the
           // missing baseline. Neither state proves the fault changed since that OPEN.
@@ -187,7 +249,7 @@ export class EmailAlerts {
           if (!baseline) {
             const event = recovering ? "RECOVERED" : incident ? "CHANGED" : "OPEN";
             incident ??= randomUUID();
-            const state = recovering ? (verifiedSync ? "synced" : service.state) : sample;
+            const state = recovering ? (verifiedSync ? "synced" : policy.syncLag ? service.state : "online") : sample;
             const mail = mailFor(service, event, incident, firstBad, now, last, state, since, this.config.statusUrl);
             enqueue.run(mail.id, service.id, mail.subject, mail.text, now, now);
             queued.push({ event, event_id: mail.id, service_id: service.id, state });
@@ -200,7 +262,7 @@ export class EmailAlerts {
         }
         const lagging = sample === "reachable-but-lagging";
         save.run(service.id, incident, confirmed, firstBad, sample, since, samples, now,
-          lagging ? service.syncTipLag! : last?.lag ?? null, lagging ? now : last?.lag_at ?? null);
+          lagging ? service.syncTipLag! : last?.lag ?? null, lagging ? now : last?.lag_at ?? null, key);
       }
       db.prepare("DELETE FROM email_alert_outbox WHERE finished < ?").run(now - retention);
       db.exec("COMMIT;");

@@ -100,6 +100,18 @@ Three consecutive offline or degraded probes open an incident by default. For CK
 
 Recovery from a measured sync fault requires at least two consecutive verified samples within one block of the reference tip, or more if `recovery_checks` is higher. A reachable response alone leaves the incident open. Startup, bulk mode, missing or conflicting evidence and stale samples interrupt confirmation. Monitor accepts tip timestamps and HTTP statistics observations up to five minutes old. A break longer than the greater of 1.5 polling intervals and two request timeouts starts a new streak. A verified gap between one block and a higher configured alert threshold also interrupts confirmation. Proof-only SPV endpoints without a height comparison retain liveness alerts. Sync alerts do not change how successful probes count toward uptime.
 
+Override only alert settings for a particular service by adding an inline table to its `[[groups.*.services]]` entry:
+
+```toml
+# Pick one or combine fields in a single table.
+# alerts = { enabled = false }           # all alert mail for this service
+# alerts = { availability = false }      # only mute offline/degraded
+# alerts = { sync_lag = false }          # only mute verified sync lag
+alerts = { lag_blocks = 5, lag_seconds = 600, failure_checks = 4, recovery_checks = 3 }
+```
+
+Unspecified thresholds inherit `[alerts.email]`, which must still be enabled globally. Alert classes default to enabled. These overrides do not affect polling, displayed status, or uptime. With only availability alerts enabled, a healthy reachable probe can close an availability incident even while syncing. With only sync alerts enabled, a failed probe cannot close a lag incident; verified sync recovery is still required. Changing thresholds resets pending confirmation streaks, not already-confirmed incidents. Muting a class retires any currently confirmed incident of that class without sending a false recovery, and discards unsent mail for the muted events. Apply edits by restarting Monitor.
+
 `OPEN` starts the incident and `RECOVERED` closes it. Each debounced transition between `offline`, `degraded` and `reachable-but-lagging` queues one `CHANGED` on the same incident. Its subject is `[Monitor Alert] CHANGED <service-id>`.
 
 The SQLite volume stores the incident and ordered outbox together. Upgrade preserves active incident IDs, first-failure times and pending deliveries. Old, unverified streaks start again. The last confirmed state comes from the original OPEN if retained. If it expired, the next confirmed offline/degraded sample establishes a baseline silently. A confirmed lag or recovery can report `previous_state: unknown` in that case. Run one active Monitor replica per database. Transport errors, 429 and 5xx get up to three delayed retries. A timeout or crash after provider acceptance can redeliver the same event ID. Use `docker compose logs -f monitor` to match incident and Cloudflare delivery logs by `event_id`. An `accepted` entry records Cloudflare's acceptance.

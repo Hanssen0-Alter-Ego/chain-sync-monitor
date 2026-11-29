@@ -78,6 +78,18 @@ Bitcoin Core 的监控账户可用 `rpcwhitelist=monitor:getblockchaininfo,getin
 
 CKBadger 必须连续至少两次与验证链尖相差不超过 1 块才恢复，`recovery_checks` 更高时采用更高值。刚恢复 HTTP、初始化、bulk、缺失、冲突及陈旧样本都不能关闭事故。节点块时间与 HTTP 统计样本的有效期为 5 分钟。采样中断超过轮询周期的 1.5 倍和请求超时的 2 倍两者中较长的一项时，重新计数。差距超过 1 块但低于自定义告警门槛时也会中断确认。其他服务沿用原有恢复条件。CKBadger 正常返回有效统计时，每次探测都计为可用，包括确认索引落后并发送告警的那一次。
 
+在任意一条 `[[groups.*.services]]` 内添加一行即可覆写该服务的告警设置：
+
+```toml
+# 三选一，或按需在同一张表内组合字段。
+# alerts = { enabled = false }           # 关闭该服务的全部邮件告警
+# alerts = { availability = false }      # 只关闭离线／降级告警
+# alerts = { sync_lag = false }          # 只关闭已验证的不同步告警
+alerts = { lag_blocks = 5, lag_seconds = 600, failure_checks = 4, recovery_checks = 3 }
+```
+
+未设置的阈值继承 `[alerts.email]`，全局仍须开启邮件告警。两类告警默认开启。覆写不改变探测、页面状态或可用率。只开可用性告警时，健康的可达探测可以结束可用性事故，即使服务还在同步。只开不同步告警时，探测失败不会关闭落后事故，仍需确认同步恢复。调整阈值会重新累计待确认的样本，但不会关闭已确认的事故。静音会结束当前属于该类的告警跟踪，不会误发恢复，并取消待发的该类邮件。配置修改后须重启 Monitor。
+
 首次确认故障发 `OPEN`，恢复发 `RECOVERED`。同一事故在 `offline`、`degraded`、`reachable-but-lagging` 之间每次确认切换，会发一封 `[Monitor Alert] CHANGED <服务 ID>`。
 
 SQLite 同一事务保存事故和待发事件。升级保留活动事故 ID、首次故障时间和待发邮件，旧版未确认的计数重新开始。仍保留的原 OPEN 可还原上次确认状态。如果 OPEN 已过保留期，下一次确认的离线或降级静默建立基线。此时首次确认索引落后或恢复可带 `previous_state: unknown`。一个数据库运行一个 Monitor 实例。网络错误、429 和 5xx 最多延迟重试 3 次。若服务商接收后响应超时或进程退出，可能重投相同事件 ID。使用 `docker compose logs -f monitor` 按 `event_id` 对应事故和投递日志。`accepted` 表示 Cloudflare 已接收。

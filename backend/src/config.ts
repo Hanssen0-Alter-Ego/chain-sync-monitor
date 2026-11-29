@@ -18,17 +18,25 @@ export interface Endpoint {
   group?: ServiceGroup;
   typeScript?: { code_hash: string; hash_type: string; args: string };
   bitcoinReference?: Endpoint;
+  alerts?: AlertOverrides;
 }
-export interface EmailAlertsConfig {
+export interface AlertThresholds {
+  failureChecks: number;
+  recoveryChecks: number;
+  lagBlocks: number;
+  lagSeconds: number;
+}
+export interface AlertOverrides extends Partial<AlertThresholds> {
+  enabled?: boolean;
+  availability?: boolean;
+  syncLag?: boolean;
+}
+export interface EmailAlertsConfig extends AlertThresholds {
   accountId: string;
   apiToken: string;
   from: string;
   to: string;
   statusUrl?: string;
-  failureChecks: number;
-  recoveryChecks: number;
-  lagBlocks: number;
-  lagSeconds: number;
 }
 
 export interface Config {
@@ -123,6 +131,32 @@ function bitcoinAuthorization(source: Record<string, unknown>, dir: string, fiel
   }
   return username === undefined ? undefined : "Basic " + Buffer.from(`${username}:${password}`).toString("base64");
 }
+const thresholdFields = {
+  failureChecks: ["failure_checks", 1, 30, 3],
+  recoveryChecks: ["recovery_checks", 1, 30, 2],
+  lagBlocks: ["lag_blocks", 2, Number.MAX_SAFE_INTEGER, 2],
+  lagSeconds: ["lag_seconds", 1, 86_400, 300],
+} as const;
+const flagFields = { enabled: "enabled", availability: "availability", syncLag: "sync_lag" } as const;
+
+function alertOverrides(value: unknown, field: string): AlertOverrides | undefined {
+  if (value === undefined) return;
+  const opts = table(value, field);
+  const allowed = new Set<string>([...Object.values(flagFields), ...Object.values(thresholdFields).map(([key]) => key)]);
+  if (Object.keys(opts).some(key => !allowed.has(key))) throw new ConfigError(`${field} 包含不支持的告警配置项。`);
+  const result: AlertOverrides = {};
+  for (const [key, name] of Object.entries(flagFields) as [keyof typeof flagFields, string][]) {
+    const value = opts[name];
+    if (value === undefined) continue;
+    if (typeof value !== "boolean") throw new ConfigError(`${field}.${name} 必须是布尔值。`);
+    result[key] = value;
+  }
+  for (const key of Object.keys(thresholdFields) as (keyof AlertThresholds)[]) {
+    const [name, low, high] = thresholdFields[key];
+    if (opts[name] !== undefined) result[key] = number(opts[name], low, high, `${field}.${name}`, true);
+  }
+  return result;
+}
 function emailAlerts(value: unknown, dir: string): EmailAlertsConfig | undefined {
   if (value === undefined) return;
   const field = "alerts.email";
@@ -142,13 +176,17 @@ function emailAlerts(value: unknown, dir: string): EmailAlertsConfig | undefined
     }
     return value;
   };
+  const threshold = (key: keyof AlertThresholds) => {
+    const [name, low, high, fallback] = thresholdFields[key];
+    return number(opts[name] ?? fallback, low, high, `${field}.${name}`, true);
+  };
   return {
     accountId: opts.account_id, apiToken, from: address("from"), to: address("to"),
     statusUrl: opts.status_url === undefined ? undefined : httpUrl(opts.status_url, `${field}.status_url`),
-    failureChecks: number(opts.failure_checks ?? 3, 1, 30, `${field}.failure_checks`, true),
-    lagBlocks: number(opts.lag_blocks ?? 2, 2, Number.MAX_SAFE_INTEGER, `${field}.lag_blocks`, true),
-    lagSeconds: number(opts.lag_seconds ?? 300, 1, 86_400, `${field}.lag_seconds`, true),
-    recoveryChecks: number(opts.recovery_checks ?? 2, 1, 30, `${field}.recovery_checks`, true),
+    failureChecks: threshold("failureChecks"),
+    recoveryChecks: threshold("recoveryChecks"),
+    lagBlocks: threshold("lagBlocks"),
+    lagSeconds: threshold("lagSeconds"),
   };
 }
 export function loadConfig(path: string): Config {
@@ -195,14 +233,15 @@ export function loadConfig(path: string): Config {
     }
     if (target.has(key)) throw new ConfigError(`${field} 的服务 ID 或探针类型在同一网络范围内重复。`);
     const endpoint: Endpoint = {
-      kind, group, label: kind === "http" ? displayLabel(service.label, field + ".label") : labels[kind],
+      kind, group, alerts: alertOverrides(service.alerts, field + ".alerts"),
+      label: kind === "http" ? displayLabel(service.label, field + ".label") : labels[kind],
       url: httpUrl(service.url, field + ".url"),
       publicUrl: service.public_url === undefined ? undefined : httpUrl(service.public_url, field + ".public_url", true),
       githubUrl: service.github_url === undefined ? undefined : githubRepository(service.github_url, field + ".github_url"),
     };
     if (kind === "btc") endpoint.authorization = bitcoinAuthorization(service, dir, field);
     if (kind === "spv") {
-      if (Object.keys(service).some(key => !["kind", "network", "url", "public_url", "github_url", "code_hash", "hash_type", "args", "bitcoin_reference"].includes(key))) {
+      if (Object.keys(service).some(key => !["kind", "network", "url", "public_url", "github_url", "code_hash", "hash_type", "args", "bitcoin_reference", "alerts"].includes(key))) {
         throw new ConfigError(`${field} 包含不支持的 SPV 配置项。`);
       }
       const { code_hash, hash_type, args } = service;

@@ -120,6 +120,16 @@ url = "http://127.0.0.1:8889"
 # lag_blocks = 2
 # lag_seconds = 300
 
+# Per-service overrides: add an inline table inside any [[groups.*.services]] entry.
+# Example: mute all mail for one service, or only mute its sync-lag alerts:
+# alerts = { enabled = false }
+# alerts = { sync_lag = false }
+# Example: keep both categories but require a larger, longer lag for that service:
+# alerts = { lag_blocks = 5, lag_seconds = 600 }
+# availability = false within the inline table mutes offline/degraded alerts only.
+# failure_checks and recovery_checks can also be overridden. Unset fields inherit
+# [alerts.email]. This never changes the probes, dashboard, or uptime calculation.
+
 # Optional: organize the dashboard by project or purpose instead of by network.
 # Group keys are independent of the chain; quoted keys may contain spaces or Unicode.
 # Put each probe in one group. Service IDs
