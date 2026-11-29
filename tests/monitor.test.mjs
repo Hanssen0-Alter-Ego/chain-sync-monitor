@@ -956,3 +956,60 @@ alerts = { lag_mode = "${mode}" }
     assert.match(sent[1].text, /event: RECOVERED[\s\S]*state: synced/);
   }
 });
+
+test("startup logs resolved alert policy once without credentials or endpoint details", t => {
+  const path = join(directory(t), "monitor.toml");
+  writeFileSync(path, `
+[[groups.btc.services]]
+kind = "spv"
+network = "testnet"
+url = "https://spv.example.test"
+alerts = { lag_mode = "stalled", lag_seconds = 600 }
+[[groups.btc.services]]
+kind = "blockbook"
+network = "testnet"
+url = "https://blockbook.example.test"
+alerts = { sync_lag = false }
+[[groups.btc.services]]
+kind = "btc"
+network = "testnet"
+url = "http://node.example.test"
+[[groups.btc.services]]
+id = "api"
+kind = "http"
+label = "Sensitive label"
+url = "https://secret-endpoint.example.test"
+`);
+  const cfg = loadConfig(path);
+  const store = new HistoryStore(cfg.historyPath);
+  const info = t.mock.method(console, "info", () => {});
+  function start(config) {
+    const m = new Monitor(config, store);
+    t.mock.method(m, "poll", async () => {});
+    m.start();
+    m.start();
+    m.stop();
+  }
+  start(cfg);
+  assert.deepEqual(JSON.parse(info.mock.calls[0].arguments[0]), {
+    message: "Monitor effective alert policies", email_alerts_enabled: false, services: [],
+  });
+  cfg.emailAlerts = {
+    accountId: "9".repeat(32), apiToken: "private-token", from: "sender@example.test",
+    to: "receiver@example.test", statusUrl: "https://status.example.test",
+    failureChecks: 5, recoveryChecks: 4, lagBlocks: 2, lagSeconds: 300,
+  };
+  start(cfg);
+  assert.equal(info.mock.callCount(), 2);
+  const record = JSON.parse(info.mock.calls[1].arguments[0]);
+  assert.equal(record.email_alerts_enabled, true);
+  const byId = Object.fromEntries(record.services.map(policy => [policy.service_id, policy]));
+  assert.deepEqual(byId["testnet3-spv"], { service_id: "testnet3-spv", availability: true, sync_lag: true,
+    failure_checks: 5, recovery_checks: 4, lag_mode: "stalled", lag_blocks: 2, lag_seconds: 600, lag_failure_checks: 5, lag_recovery_checks: 4 });
+  assert.deepEqual(byId["testnet3-btc"], { service_id: "testnet3-btc", availability: true, sync_lag: true,
+    failure_checks: 5, recovery_checks: 4, lag_mode: "gap", lag_blocks: 2, lag_seconds: 300, lag_failure_checks: 5, lag_recovery_checks: 4 });
+  assert.equal(byId["testnet3-blockbook"].sync_lag, false);
+  assert.equal(byId["testnet3-blockbook"].lag_mode, undefined);
+  assert.equal(byId["service-http:api"].sync_lag, false);
+  assert.doesNotMatch(info.mock.calls[1].arguments[0], /private-token|@example|https?:\/\/|Sensitive label|999999/);
+});
