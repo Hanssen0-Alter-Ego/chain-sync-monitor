@@ -873,3 +873,69 @@ test("CKBadger alert evidence needs a fresh same-network CKB tip and an incremen
   stats.latestBlock = 98; await check(undefined);
   delete syncStatus.syncedBlock; await check(undefined, false);
 });
+
+test("Blockbook catch-up opens a verified lag incident without reducing uptime", async t => {
+  const dir = directory(t);
+  const hash = "ab".repeat(32);
+  let initialSync = true;
+  let height = 97;
+  const upstream = await listen(t, createServer(async (req, res) => {
+    if (req.url === "/book/api/") {
+      return json(res, {
+        blockbook: { bestHeight: height, inSync: height === 100, inSyncMempool: true, initialSync },
+        backend: { chain: "test", blocks: 100, bestBlockHash: hash },
+      });
+    }
+    const { method } = await payload(req);
+    if (method === "getblockchaininfo") {
+      return json(res, reply({ chain: "test", blocks: 100, headers: 100, initialblockdownload: false, bestblockhash: hash }));
+    }
+    if (method === "getindexinfo") return json(res, reply({}));
+    res.writeHead(404).end();
+  }));
+  const path = join(dir, "monitor.toml");
+  writeFileSync(path, `[monitor]
+interval_seconds = 20
+[[groups.btc.services]]
+kind = "btc"
+network = "testnet"
+url = "${upstream}/core"
+[[groups.btc.services]]
+kind = "blockbook"
+network = "testnet"
+url = "${upstream}/book"
+`);
+  const cfg = loadConfig(path);
+  cfg.emailAlerts = {
+    accountId: "1".repeat(32), apiToken: "mock", from: "monitor@example.test", to: "alerts@example.test",
+    failureChecks: 3, recoveryChecks: 2, lagBlocks: 2, lagSeconds: 300,
+  };
+  const sent = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    sent.push(JSON.parse(init.body));
+    return Response.json({ success: true, result: { queued: [cfg.emailAlerts.to] } });
+  });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const monitor = new Monitor(cfg, new HistoryStore(cfg.historyPath));
+  const poll = async (times, gap) => {
+    for (let i = 0; i < times; i++) {
+      now += 20_000;
+      await monitor.poll();
+      await new Promise(resolve => setImmediate(resolve));
+      const book = monitor.snapshot.services.find(service => service.kind === "blockbook");
+      assert.equal(book.probeAvailable, true);
+      assert.equal(book.syncTipLag, gap);
+      assert.equal(book.availability.windows[0].ratio, 1);
+    }
+  };
+  await poll(16, undefined);
+  initialSync = false;
+  await poll(15, 3);
+  assert.deepEqual(sent, []);
+  await poll(1, 3);
+  assert.match(sent[0].text, /event: OPEN[\s\S]*state: reachable-but-lagging/);
+  height = 100;
+  await poll(2, 0);
+  assert.match(sent[1].text, /event: RECOVERED[\s\S]*state: synced/);
+});
