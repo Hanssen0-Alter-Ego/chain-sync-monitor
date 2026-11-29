@@ -10,6 +10,7 @@ import { test } from "node:test";
 import { loadConfig } from "../dist/server/backend/src/config.js";
 import { HistoryStore } from "../dist/server/backend/src/history.js";
 import { Monitor } from "../dist/server/backend/src/monitor.js";
+import { StalledSync } from "../dist/server/backend/src/sync-alerts.js";
 import { EmailAlerts, sendCloudflareEmail } from "../dist/server/backend/src/email-alerts.js";
 
 const config = {
@@ -354,16 +355,17 @@ label = "Health"
 url = "https://example.com/health"
 alerts = { enabled = false }
 `;
-  writeFileSync(path, prefix + "alerts = { availability = false, lag_blocks = 6, lag_seconds = 600, recovery_checks = 4 }\n" + suffix);
+  writeFileSync(path, prefix + "alerts = { availability = false, lag_blocks = 6, lag_seconds = 600, recovery_checks = 4, lag_mode = \"stalled\" }\n" + suffix);
   const cfg = loadConfig(path);
   assert.deepEqual(cfg.endpoints.testnet3.get("spv").alerts, {
-    availability: false, lagBlocks: 6, lagSeconds: 600, recoveryChecks: 4,
+    availability: false, lagBlocks: 6, lagSeconds: 600, recoveryChecks: 4, lagMode: "stalled",
   });
   assert.deepEqual(cfg.unscoped.get("http:health").alerts, { enabled: false });
   for (const entry of [
     ["alerts = false", /\.alerts/],
     ['alerts = { sync_lag = "false" }', /\.alerts\.sync_lag/],
     ["alerts = { sync_lag_enabled = false }", /\.alerts/],
+    ['alerts = { lag_mode = "anything" }', /\.alerts\.lag_mode/],
     ["alerts = { lag_blocks = 1 }", /\.alerts\.lag_blocks/],
     ["alerts = { lag_seconds = 86401 }", /\.alerts\.lag_seconds/],
     ["alerts = { failure_checks = 0 }", /\.alerts\.failure_checks/],
@@ -480,4 +482,23 @@ ${alerts}
   ]);
   assert.ok(monitor.snapshot.services.every(x => !Object.hasOwn(x, "alerts")));
   assert.deepEqual(sent.map(x => x.subject), ["[Monitor Alert] OPEN service-http:live"]);
+});
+
+test("stall timer requires continuous measurements and ignores rollback bounce", () => {
+  const tracker = new StalledSync();
+  const tick = (ms, height, gap = 20) =>
+    tracker.sample({ ...service("syncing", true, gap), syncTipHeight: height },
+      gap >= 2, ms, 4500, 10, 2);
+  assert.equal(tick(0, 100), null);
+  assert.equal(tick(4000, 99, 21), null);
+  assert.equal(tick(8000, 100, 23), null);
+  assert.deepEqual(tick(10000, 100, 22), { state: "reachable-but-lagging", since: 0 });
+  assert.deepEqual(tick(12000, 101, 25), { state: "healthy", since: 12000 });
+  assert.equal(tick(12000, 101, 25), null); // Duplicate sample.
+  assert.equal(tick(13000, 100), null); // A rollback interrupts recovery.
+  assert.equal(tick(14000, undefined), null);
+  assert.equal(tick(16000, 101), null);
+  assert.equal(tick(24000, 101), null);
+  assert.equal(tick(26000, 102, 1), null);
+  assert.equal(tick(28000, 102), null);
 });

@@ -30,6 +30,7 @@ export interface AlertOverrides extends Partial<AlertThresholds> {
   enabled?: boolean;
   availability?: boolean;
   syncLag?: boolean;
+  lagMode?: "gap" | "stalled";
 }
 export interface EmailAlertsConfig extends AlertThresholds {
   accountId: string;
@@ -142,9 +143,15 @@ const flagFields = { enabled: "enabled", availability: "availability", syncLag: 
 function alertOverrides(value: unknown, field: string): AlertOverrides | undefined {
   if (value === undefined) return;
   const opts = table(value, field);
-  const allowed = new Set<string>([...Object.values(flagFields), ...Object.values(thresholdFields).map(([key]) => key)]);
+  const allowed = new Set<string>(["lag_mode", ...Object.values(flagFields), ...Object.values(thresholdFields).map(([key]) => key)]);
   if (Object.keys(opts).some(key => !allowed.has(key))) throw new ConfigError(`${field} 包含不支持的告警配置项。`);
   const result: AlertOverrides = {};
+  if (opts.lag_mode !== undefined) {
+    if (opts.lag_mode !== "gap" && opts.lag_mode !== "stalled") {
+      throw new ConfigError(`${field}.lag_mode 必须是 gap 或 stalled。`);
+    }
+    result.lagMode = opts.lag_mode;
+  }
   for (const [key, name] of Object.entries(flagFields) as [keyof typeof flagFields, string][]) {
     const value = opts[name];
     if (value === undefined) continue;

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type { Service } from "../../shared/status.js";
 import { record, type AlertOverrides, type AlertThresholds, type EmailAlertsConfig } from "./config.js";
-import { measuredSyncGap, sampleSync, syncPolicy } from "./sync-alerts.js";
+import { measuredSyncGap, sampleSync, StalledSync, syncPolicy } from "./sync-alerts.js";
 
 const retryDelays = [30_000, 120_000, 600_000] as const;
 const retention = 7 * 24 * 60 * 60 * 1000;
@@ -49,7 +49,7 @@ export async function sendCloudflareEmail(
   }
 }
 
-type AlertPolicy = AlertThresholds & { availability: boolean; syncLag: boolean };
+type AlertPolicy = AlertThresholds & { availability: boolean; syncLag: boolean; lagMode?: "stalled" };
 type AlertClass = "availability" | "syncLag";
 
 function faultClass(fault: string | null): AlertClass {
@@ -63,16 +63,18 @@ function observation(service: Service, policy: AlertPolicy, previouslyMeasuredLa
   return sampleSync(service, policy.lagBlocks, previouslyMeasuredLag);
 }
 
-function reason(state: string, service: Service) {
+function reason(state: string, service: Service, stalled: boolean) {
   const policy = syncPolicy(service.kind);
-  if (state === "reachable-but-lagging" && policy) return `Sync persistently behind ${policy.reference}`;
+  if (state === "reachable-but-lagging" && policy) return stalled
+    ? `Sync behind ${policy.reference} with no block height progress` : `Sync persistently behind ${policy.reference}`;
+  if (state === "syncing" && stalled) return "Verified block height progress resumed";
   if (state === "synced" && policy) return `Sync within one block of ${policy.reference}`;
   return service.note ?? `Probe reports ${service.state}`;
 }
 
 function mailFor(
   service: Service, kind: EventKind, incident: string, firstBad: number, observedAt: number,
-  last: ServiceState | undefined, state: string, since: number, statusUrl?: string,
+  last: ServiceState | undefined, state: string, since: number, statusUrl?: string, stalled = false,
 ) {
   const suffix = kind === "CHANGED" ? `changed:${randomUUID()}` : kind.toLowerCase();
   const id = `${incident}:${suffix}`;
@@ -89,7 +91,7 @@ function mailFor(
     `state: ${state}`,
     `previous_state: ${last?.confirmed ?? (kind === "OPEN" ? "none" : "unknown")}`,
     `probe_state: ${service.state}`,
-    `reason: ${reason(state, service)}`,
+    `reason: ${reason(state, service, stalled)}`,
     `state_observed_since: ${iso(since)}`,
     `first_bad_at: ${iso(firstBad)}`,
     `observed_at: ${iso(observedAt)}`,
@@ -140,6 +142,7 @@ function initialize(db: DatabaseSync) {
 export class EmailAlerts {
   private sending?: Promise<void>;
   private initialized = false;
+  private readonly stalledSync = new StalledSync();
   constructor(
     private readonly dbPath: string,
     private readonly config: EmailAlertsConfig,
@@ -158,6 +161,7 @@ export class EmailAlerts {
       recoveryChecks: local?.recoveryChecks ?? this.config.recoveryChecks,
       lagBlocks: local?.lagBlocks ?? this.config.lagBlocks,
       lagSeconds: local?.lagSeconds ?? this.config.lagSeconds,
+      lagMode: local?.lagMode === "stalled" ? "stalled" : undefined,
     };
   }
 
@@ -223,7 +227,12 @@ export class EmailAlerts {
         const last = read.get(service.id) as ServiceState | undefined;
         const policyChanged = last?.policy_key == null ? this.overrides.has(service.id) : last.policy_key !== key;
         if (!policyChanged && now === last?.last_seen) continue;
-        const sample = observation(service, policy, last?.lag_at != null);
+        const raw = observation(service, policy, last?.lag_at != null);
+        const stalled = policy.lagMode === "stalled";
+        const progress = stalled ? this.stalledSync.sample(service, raw === "reachable-but-lagging",
+          now, this.maxSampleGapMs, policy.lagSeconds, policy.failureChecks) : null;
+        const sample = stalled && raw === "reachable-but-lagging" ? progress?.state ?? null : raw;
+        const progressionRecovery = raw === "reachable-but-lagging" && sample === "healthy";
         let incident = last?.incident ?? null, confirmed = last?.confirmed ?? null;
         if (!incident && (!sample || sample === "healthy")) {
           if (last) clear.run(service.id);
@@ -234,7 +243,7 @@ export class EmailAlerts {
         // Preserve OPEN on consecutive failures even if HTTP failure and transport failure alternate.
         const continuingFailure = timely && !incident && (sample === "offline" || sample === "degraded")
           && (last.candidate === "offline" || last.candidate === "degraded");
-        const since = same ? last.since : now;
+        const since = sample === "reachable-but-lagging" && progress ? progress.since : same ? last.since : now;
         const samples = same || continuingFailure ? last.samples + 1 : 1;
         const firstBad = incident || continuingFailure ? last?.first_bad ?? since : since;
         const recovering = sample === "healthy";
@@ -242,15 +251,17 @@ export class EmailAlerts {
         const checks = recovering ? Math.max(verifiedSync ? 2 : 1, policy.recoveryChecks)
           : policy.failureChecks;
         const sustained = sample !== "reachable-but-lagging" || (samples >= 2 && now - since >= policy.lagSeconds * 1000);
-        if (sample && sample !== confirmed && samples >= checks && sustained) {
+        // StalledSync has already counted consecutive verified samples over the timeout.
+        const ready = sample === "reachable-but-lagging" && stalled ? true : samples >= checks && sustained;
+        if (sample && sample !== confirmed && ready) {
           // With an expired legacy OPEN, confirming offline/degraded establishes the
           // missing baseline. Neither state proves the fault changed since that OPEN.
           const baseline = incident && !confirmed && (sample === "offline" || sample === "degraded");
           if (!baseline) {
             const event = recovering ? "RECOVERED" : incident ? "CHANGED" : "OPEN";
             incident ??= randomUUID();
-            const state = recovering ? (verifiedSync ? "synced" : policy.syncLag ? service.state : "online") : sample;
-            const mail = mailFor(service, event, incident, firstBad, now, last, state, since, this.config.statusUrl);
+            const state = recovering ? (progressionRecovery ? "syncing" : verifiedSync ? "synced" : policy.syncLag ? service.state : "online") : sample;
+            const mail = mailFor(service, event, incident, firstBad, now, last, state, since, this.config.statusUrl, stalled);
             enqueue.run(mail.id, service.id, mail.subject, mail.text, now, now);
             queued.push({ event, event_id: mail.id, service_id: service.id, state });
           }

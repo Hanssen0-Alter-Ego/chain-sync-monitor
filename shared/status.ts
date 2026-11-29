@@ -22,6 +22,8 @@ export interface Reading {
   bitcoinIndexes?: BitcoinIndexes;
   /** Verified gap on a live, non-initial sync path. Absent when not established. */
   syncTipLag?: number;
+  /** Service height from the same observation as syncTipLag, not the reference height. */
+  syncTipHeight?: number;
 }
 export interface AvailabilityBin { startMinute: number; available: number; total: number }
 export interface Availability {
