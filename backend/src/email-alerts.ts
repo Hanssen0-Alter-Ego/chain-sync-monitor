@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type { Service } from "../../shared/status.js";
 import { record, type EmailAlertsConfig } from "./config.js";
+import { measuredSyncGap, sampleSync, syncPolicy } from "./sync-alerts.js";
 
 const retryDelays = [30_000, 120_000, 600_000] as const;
 const retention = 7 * 24 * 60 * 60 * 1000;
@@ -48,19 +49,16 @@ export async function sendCloudflareEmail(
   }
 }
 
-function observation(service: Service, config: EmailAlertsConfig): Sample {
+function observation(service: Service, config: EmailAlertsConfig, previouslyMeasuredLag: boolean): Sample {
   if (service.state === "offline" || service.state === "degraded") return service.state;
   if (!service.probeAvailable || !["synced", "online", "syncing"].includes(service.state)) return null;
-  if (service.kind !== "ckbadger") return "healthy";
-  const gap = service.syncTipLag;
-  if (gap === undefined || !Number.isSafeInteger(gap) || gap < 0) return null;
-  if (gap <= 1) return "healthy";
-  return gap >= config.lagBlocks ? "reachable-but-lagging" : null;
+  return sampleSync(service, config.lagBlocks, previouslyMeasuredLag);
 }
 
 function reason(state: string, service: Service) {
-  if (state === "reachable-but-lagging") return "Index persistently behind the verified CKB tip";
-  if (state === "synced" && service.kind === "ckbadger") return "Index within one block of the verified CKB tip";
+  const policy = syncPolicy(service.kind);
+  if (state === "reachable-but-lagging" && policy) return `Sync persistently behind ${policy.reference}`;
+  if (state === "synced" && policy) return `Sync within one block of ${policy.reference}`;
   return service.note ?? `Probe reports ${service.state}`;
 }
 
@@ -163,7 +161,7 @@ export class EmailAlerts {
       for (const service of services) {
         const last = read.get(service.id) as ServiceState | undefined;
         if (now === last?.last_seen) continue;
-        const sample = observation(service, this.config);
+        const sample = observation(service, this.config, last?.lag_at != null);
         let incident = last?.incident ?? null, confirmed = last?.confirmed ?? null;
         if (!incident && (!sample || sample === "healthy")) {
           if (last) clear.run(service.id);
@@ -178,7 +176,8 @@ export class EmailAlerts {
         const samples = same || continuingFailure ? last.samples + 1 : 1;
         const firstBad = incident || continuingFailure ? last?.first_bad ?? since : since;
         const recovering = sample === "healthy";
-        const checks = recovering ? Math.max(service.kind === "ckbadger" ? 2 : 1, this.config.recoveryChecks)
+        const verifiedSync = measuredSyncGap(service) !== undefined;
+        const checks = recovering ? Math.max(verifiedSync ? 2 : 1, this.config.recoveryChecks)
           : this.config.failureChecks;
         const sustained = sample !== "reachable-but-lagging" || (samples >= 2 && now - since >= this.config.lagSeconds * 1000);
         if (sample && sample !== confirmed && samples >= checks && sustained) {
@@ -188,7 +187,7 @@ export class EmailAlerts {
           if (!baseline) {
             const event = recovering ? "RECOVERED" : incident ? "CHANGED" : "OPEN";
             incident ??= randomUUID();
-            const state = recovering ? (service.kind === "ckbadger" ? "synced" : service.state) : sample;
+            const state = recovering ? (verifiedSync ? "synced" : service.state) : sample;
             const mail = mailFor(service, event, incident, firstBad, now, last, state, since, this.config.statusUrl);
             enqueue.run(mail.id, service.id, mail.subject, mail.text, now, now);
             queued.push({ event, event_id: mail.id, service_id: service.id, state });

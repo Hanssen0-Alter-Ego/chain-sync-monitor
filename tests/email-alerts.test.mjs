@@ -171,55 +171,66 @@ url = "${base}"
   await new Promise(resolve => setImmediate(resolve));
 });
 
-test("continuous verified lag opens at five minutes; gaps, jitter and restarts preserve the incident", async t => {
-  const db = join(directory(t), "monitor.sqlite3");
-  const sent = [];
-  const send = async (_config, mail) => { sent.push(mail); return { ok: true }; };
-  let alerts = new EmailAlerts(db, config, send);
-  let now = 1_800_000_000_000;
-  const poll = (state = "syncing", gap = 2, elapsed = 30_000) => {
-    now += elapsed;
-    alerts.observe([service(state, state !== "offline", gap)], now);
-  };
-  const repeat = (count, ...args) => { for (let i = 0; i < count; i++) poll(...args); };
-  repeat(10);
-  poll("unknown"); // A neutral sample interrupts the 4m30s streak.
-  repeat(10);
-  poll("syncing", 2, 120_000); // Missed polls cannot count as observed lag time.
-  repeat(9);
-  await alerts.flush(now);
-  assert.equal(sent.length, 0);
-  alerts = new EmailAlerts(db, config, send);
-  poll();
-  const firstLag = now;
-  repeat(4);
-  repeat(3, "offline");
-  repeat(10); // HTTP back for 4m30s, still no confirmed business transition.
-  await alerts.flush(now);
-  assert.deepEqual(sent.map(m => m.subject.split(" ")[2]), ["OPEN", "CHANGED"]);
-  poll();
-  repeat(3, "offline");
-  repeat(11);
-  poll("synced", 1);
-  alerts.observe([service("synced", true, 1)], now); // Duplicate poll.
-  poll("unknown");
-  poll("synced", 0);
-  await alerts.flush(now);
-  assert.equal(sent.length, 5);
-  poll("syncing", 1);
-  await alerts.flush(now);
-  const values = key => sent.map(m => m.text.match(new RegExp("^" + key + ": (.+)$", "m"))?.[1]);
-  assert.deepEqual(values("event"), ["OPEN", "CHANGED", "CHANGED", "CHANGED", "CHANGED", "RECOVERED"]);
-  const lag = "reachable-but-lagging";
-  assert.deepEqual(values("state"), [lag, "offline", lag, "offline", lag, "synced"]);
-  assert.deepEqual(values("previous_state"), ["none", lag, "offline", lag, "offline", lag]);
-  assert.equal(values("previous_tip_lag_blocks")[1], "2");
-  assert.equal(new Set(values("event_id")).size, 6);
-  assert.equal(new Set(values("incident_id")).size, 1);
-  assert.equal(values("observed_at")[0], new Date(firstLag).toISOString());
-  assert.equal(values("state_observed_since")[0], new Date(firstLag - 300_000).toISOString());
-  assert.equal(values("tip_lag_blocks")[0], "2");
-});
+for (const kind of ["ckbadger", "blockbook", "btc", "ckb", "spv"]) {
+  test(`${kind}: five-minute verified lag and state transitions survive gaps, jitter and restarts`, async t => {
+    const db = join(directory(t), "monitor.sqlite3");
+    const sent = [];
+    const send = async (_config, mail) => { sent.push(mail); return { ok: true }; };
+    let alerts = new EmailAlerts(db, config, send);
+    let now = 1_800_000_000_000;
+    const sample = (state, available, gap) => kind === "ckbadger" ? service(state, available, gap) : {
+      ...service(state, available, gap), id: `testnet3-${kind}`, label: kind, kind, network: "testnet3",
+    };
+    const poll = (state = "syncing", gap = 2, elapsed = 30_000) => {
+      now += elapsed;
+      alerts.observe([sample(state, state !== "offline", gap)], now);
+    };
+    const repeat = (count, ...args) => { for (let i = 0; i < count; i++) poll(...args); };
+    // An initial sync / unverified comparison reports no usable gap.
+    for (let i = 0; i < 12; i++) {
+      now += 30_000;
+      alerts.observe([sample("syncing", true, undefined)], now);
+    }
+    repeat(10);
+    poll("unknown"); // A neutral sample interrupts the 4m30s streak.
+    repeat(10);
+    poll("syncing", 2, 120_000); // Missed polls cannot count as observed lag time.
+    repeat(9);
+    await alerts.flush(now);
+    assert.equal(sent.length, 0);
+    alerts = new EmailAlerts(db, config, send);
+    poll();
+    const firstLag = now;
+    repeat(4);
+    repeat(3, "offline");
+    repeat(10); // HTTP back for 4m30s, still no confirmed business transition.
+    await alerts.flush(now);
+    assert.deepEqual(sent.map(m => m.subject.split(" ")[2]), ["OPEN", "CHANGED"]);
+    poll();
+    repeat(3, "offline");
+    repeat(11);
+    poll("synced", 1);
+    alerts.observe([sample("synced", true, 1)], now); // Duplicate poll.
+    poll("unknown");
+    poll("synced", 0);
+    await alerts.flush(now);
+    assert.equal(sent.length, 5);
+    poll("syncing", 1);
+    await alerts.flush(now);
+    const values = key => sent.map(m => m.text.match(new RegExp("^" + key + ": (.+)$", "m"))?.[1]);
+    assert.deepEqual(values("event"), ["OPEN", "CHANGED", "CHANGED", "CHANGED", "CHANGED", "RECOVERED"]);
+    const lag = "reachable-but-lagging";
+    assert.deepEqual(values("state"), [lag, "offline", lag, "offline", lag, "synced"]);
+    assert.deepEqual(values("previous_state"), ["none", lag, "offline", lag, "offline", lag]);
+    assert.equal(values("previous_tip_lag_blocks")[1], "2");
+    assert.equal(new Set(values("event_id")).size, 6);
+    assert.equal(new Set(values("incident_id")).size, 1);
+    assert.equal(values("observed_at")[0], new Date(firstLag).toISOString());
+    assert.equal(values("state_observed_since")[0], new Date(firstLag - 300_000).toISOString());
+    assert.equal(values("tip_lag_blocks")[0], "2");
+    assert.match(values("reason")[0], {ckbadger: /CKB tip/, blockbook: /Bitcoin Core tip/, btc: /locally known headers/, ckb: /best-known height/, spv: /Bitcoin Core tip/}[kind]);
+  });
+}
 
 test("a gap in the neutral band cannot close an active lag incident", async t => {
   const sent = [];
@@ -301,4 +312,30 @@ test("an HTTP service opens on consecutive failures and debounces later fault ch
   await alerts.flush(now);
   assert.deepEqual(sent.map(m => m.subject.split(" ")[2]), ["OPEN", "CHANGED", "RECOVERED"]);
   assert.match(sent[1].text, /state: offline\nprevious_state: degraded/);
+});
+
+test("proof-only SPV can recover liveness without claiming chain sync or erasing measured lag", async t => {
+  const sent = [];
+  const alerts = new EmailAlerts(join(directory(t), "history"), config,
+    async (_config, mail) => { sent.push(mail); return { ok: true }; });
+  let now = 1_800_000_000_000;
+  const sample = (state, gap) => {
+    now += 30_000;
+    alerts.observe([{ ...service(state, state !== "offline", gap),
+      id: "testnet3-spv", label: "SPV", kind: "spv", network: "testnet3",
+    }], now);
+  };
+  for (let i = 0; i < 3; i++) sample("offline");
+  for (let i = 0; i < 2; i++) sample("online");
+  await alerts.flush(now);
+  assert.match(sent[1].text, /event: RECOVERED[\s\S]*\nstate: online\n/);
+  for (let i = 0; i < 11; i++) sample("syncing", 3);
+  for (let i = 0; i < 3; i++) sample("online");
+  await alerts.flush(now);
+  assert.equal(sent.length, 3);
+  assert.match(sent[2].text, /state: reachable-but-lagging/);
+  sample("synced", 0);
+  sample("synced", 0);
+  await alerts.flush(now);
+  assert.match(sent[3].text, /event: RECOVERED[\s\S]*\nstate: synced\n/);
 });
