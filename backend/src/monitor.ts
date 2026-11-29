@@ -122,6 +122,12 @@ export class Monitor {
   }
   start() {
     if (this.initialPoll) return;
+    const alerts = this.alerts;
+    console.info(JSON.stringify({
+      message: "Monitor effective alert policies",
+      email_alerts_enabled: alerts !== undefined,
+      services: alerts ? this.probes.map(({ id, endpoint }) => alerts.describePolicy(id, endpoint.kind)) : [],
+    }));
     const tick = async () => {
       const start = performance.now();
       try { await this.poll(); }

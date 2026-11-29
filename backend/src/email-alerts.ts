@@ -165,6 +165,19 @@ export class EmailAlerts {
     };
   }
 
+  describePolicy(id: string, kind: Service["kind"]) {
+    const policy = this.policy(id);
+    const syncLag = policy.syncLag && syncPolicy(kind) !== undefined;
+    return {
+      service_id: id, availability: policy.availability, sync_lag: syncLag,
+      ...(policy.availability || syncLag ? { failure_checks: policy.failureChecks, recovery_checks: policy.recoveryChecks } : {}),
+      ...(syncLag ? {
+        lag_mode: policy.lagMode ?? "gap", lag_blocks: policy.lagBlocks, lag_seconds: policy.lagSeconds,
+        lag_failure_checks: Math.max(2, policy.failureChecks), lag_recovery_checks: Math.max(2, policy.recoveryChecks),
+      } : {}),
+    };
+  }
+
   private discardMuted(db: DatabaseSync) {
     for (const id of this.overrides.keys()) {
       const policy = this.policy(id);

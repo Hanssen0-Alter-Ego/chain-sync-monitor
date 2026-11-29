@@ -92,6 +92,8 @@ alerts = { lag_blocks = 5, lag_seconds = 600, failure_checks = 4, recovery_check
 
 只想在落后且卡住时告警，可设置 `alerts = { lag_mode = "stalled", lag_seconds = 600 }`。默认 `"gap"` 保留原行为。新模式要求已核实的差距持续达到 `lag_blocks`，且服务自身区块高度（不是链尖或差距）在 `lag_seconds` 内没有创新高，并满足采样次数。回滚后只回到原高度不算推进。样本缺失、采样中断、差距低于阈值或重启 Monitor 都会重置卡停计时。确认恢复推进后，即使仍落后也会发送恢复通知，标记为 `syncing` 而不是 `synced`。原始落后差值、可用率和离线／降级告警不变。
 
+启动时 Monitor 输出一条名为 `Monitor effective alert policies` 的 JSON 日志，列出每个服务实际生效的告警开关、阈值和模式；全局关闭时显示 `email_alerts_enabled: false`。不打印 URL、凭据、服务显示名或邮件地址。同步规则仍须取得可验证落后数据后才能触发。
+
 首次确认故障发 `OPEN`，恢复发 `RECOVERED`。同一事故在 `offline`、`degraded`、`reachable-but-lagging` 之间每次确认切换，会发一封 `[Monitor Alert] CHANGED <服务 ID>`。
 
 SQLite 同一事务保存事故和待发事件。升级保留活动事故 ID、首次故障时间和待发邮件，旧版未确认的计数重新开始。仍保留的原 OPEN 可还原上次确认状态。如果 OPEN 已过保留期，下一次确认的离线或降级静默建立基线。此时首次确认索引落后或恢复可带 `previous_state: unknown`。一个数据库运行一个 Monitor 实例。网络错误、429 和 5xx 最多延迟重试 3 次。若服务商接收后响应超时或进程退出，可能重投相同事件 ID。使用 `docker compose logs -f monitor` 按 `event_id` 对应事故和投递日志。`accepted` 表示 Cloudflare 已接收。
