@@ -104,7 +104,7 @@ export class Monitor {
           const syncTipLag = await verifiedBadgerLag(network, reference, this.config.timeoutSeconds, result.badgerIndex, tip);
           if (syncTipLag !== undefined) {
             return { ...result.reading, state: syncTipLag > 0 ? "syncing" as const : result.reading.state,
-              metrics: [...result.reading.metrics, metric("已验证区块高度", tip.height)], syncTipLag };
+              metrics: [...result.reading.metrics, metric("已验证区块高度", tip.height)], syncTipLag, syncTipHeight: result.badgerIndex.height };
           }
         }
       }

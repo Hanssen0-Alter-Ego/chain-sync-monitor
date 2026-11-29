@@ -76,15 +76,15 @@ async function bitcoin(network: Network, endpoint: Endpoint, timeout: number): P
   const stamp = new Date((nat(info.time) ?? 0) * 1000);
   if (stamp.getTime()) rows.push(metric("最新区块时间", stamp.toISOString()));
   const bitcoinIndexes = await readBitcoinIndexes(endpoint, timeout - (performance.now() - start) / 1000);
-  const indexLags = Object.values(bitcoinIndexes).flatMap(index => index.state === "syncing" ? [headers - index.height] : []);
+  const syncHeight = Math.min(height, ...Object.values(bitcoinIndexes).flatMap(index => index.state === "syncing" ? [index.height] : []));
   const syncTipLag = !info.initialblockdownload && !Object.values(bitcoinIndexes).some(index =>
     index.state === "unavailable" || index.state === "syncing" && index.height > height)
-    ? Math.max(headers - height, ...indexLags) : undefined;
+    ? headers - syncHeight : undefined;
   return {
     reading: {
       ...reading(synced ? "synced" : "syncing", rows,
         "按本节点所见的区块头判断，不代表已核对外部网络高度。", fraction(info.verificationprogress)),
-      bitcoinIndexes, syncTipLag,
+      bitcoinIndexes, syncTipLag, syncTipHeight: syncTipLag === undefined ? undefined : syncHeight,
     },
     available: true, tip,
   };
@@ -148,7 +148,7 @@ async function ckb(endpoint: Endpoint, timeout: number): Promise<Observation> {
   const syncing = s && (s.ibd || (best !== undefined && s.height < best) || i.height < s.height);
   const syncTipLag = s && !s.ibd && best !== undefined && best >= s.height && s.height >= i.height
     ? best - i.height : undefined;
-  return { reading: { ...reading(syncing ? "syncing" : "synced", rows), syncTipLag }, available: true, ckbTip };
+  return { reading: { ...reading(syncing ? "syncing" : "synced", rows), syncTipLag, syncTipHeight: syncTipLag === undefined ? undefined : i.height }, available: true, ckbTip };
 }
 async function blockbook(network: Network, endpoint: Endpoint, timeout: number): Promise<BaseProbe> {
   const base = endpoint.url.replace(/\/+$/, "");
@@ -163,7 +163,7 @@ export function compareBlockbook(network: Network, book: Record<string, unknown>
   const height = nat(book.bestHeight), chainSync = book.inSync, mempoolSync = book.inSyncMempool;
   const rows = height === undefined ? [] : [metric("索引高度", height)];
   const done = (state: State, note: string, progress?: number, syncTipLag?: number) => ({
-    result: { ...reading(state, rows, note, progress), syncTipLag }, height,
+    result: { ...reading(state, rows, note, progress), syncTipLag, syncTipHeight: syncTipLag === undefined ? undefined : height }, height,
   });
   if (typeof chainSync === "boolean") rows.push(metric("链同步", chainSync ? "是" : "否"));
   if (typeof mempoolSync === "boolean") rows.push(metric("内存池同步", mempoolSync ? "是" : "否"));
@@ -381,7 +381,7 @@ export async function inspectOnchain(
     return {
       ...reading(lag ? "syncing" : "synced", metrics, note,
         observed.height > first ? (tip - first) / (observed.height - first) : undefined),
-      syncTipLag: lag,
+      syncTipLag: lag, syncTipHeight: tip,
     };
   } catch (error) {
     return { ...live, state: "degraded", note: "RPC 在线；链上检查未成功。" + (error instanceof ProbeError ? error.note : "") };

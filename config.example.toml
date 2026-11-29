@@ -125,6 +125,7 @@ url = "http://127.0.0.1:8889"
 # alerts = { enabled = false }
 # alerts = { sync_lag = false }
 # Example: keep both categories but require a larger, longer lag for that service:
+# alerts = { lag_mode = "stalled", lag_blocks = 5, lag_seconds = 600 }
 # alerts = { lag_blocks = 5, lag_seconds = 600 }
 # availability = false within the inline table mutes offline/degraded alerts only.
 # failure_checks and recovery_checks can also be overridden. Unset fields inherit

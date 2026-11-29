@@ -31,3 +31,31 @@ export function sampleSync(service: Service, lagBlocks: number, previouslyMeasur
   if (gap <= 1) return "healthy";
   return gap >= lagBlocks ? "reachable-but-lagging" : null;
 }
+
+// Track the service's own verified height, not the size of the moving gap.
+type Progress = { height: number; since: number; samples: number; seen: number; advanced: boolean };
+
+export class StalledSync {
+  private readonly progress = new Map<string, Progress>();
+
+  sample(service: Service, lagging: boolean, now: number, maxGap: number, seconds: number, checks: number) {
+    const height = service.syncTipHeight;
+    if (!lagging || height === undefined || !Number.isSafeInteger(height) || height < 0) {
+      this.progress.delete(service.id);
+      return null;
+    }
+    const previous = this.progress.get(service.id);
+    if (previous?.seen === now) return null;
+    const last = previous && now > previous.seen && now - previous.seen <= maxGap ? previous : undefined;
+    const advanced = last !== undefined && height > last.height;
+    // A rollback or bounce back to an already observed height is not progress.
+    const current = !last || advanced
+      ? { height, since: now, samples: 1, seen: now, advanced }
+      : { ...last, seen: now, samples: last.samples + 1 };
+    this.progress.set(service.id, current);
+    if (now - current.since >= seconds * 1000) {
+      return current.samples >= Math.max(2, checks) ? { state: "reachable-but-lagging" as const, since: current.since } : null;
+    }
+    return current.advanced && height === current.height ? { state: "healthy" as const, since: current.since } : null;
+  }
+}

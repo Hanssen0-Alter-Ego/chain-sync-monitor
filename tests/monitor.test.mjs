@@ -874,7 +874,7 @@ test("CKBadger alert evidence needs a fresh same-network CKB tip and an incremen
   delete syncStatus.syncedBlock; await check(undefined, false);
 });
 
-test("Blockbook catch-up opens a verified lag incident without reducing uptime", async t => {
+for (const mode of ["gap", "stalled"]) test(`Blockbook ${mode} lag alerts preserve uptime end to end`, async t => {
   const dir = directory(t);
   const hash = "ab".repeat(32);
   let initialSync = true;
@@ -904,6 +904,7 @@ url = "${upstream}/core"
 kind = "blockbook"
 network = "testnet"
 url = "${upstream}/book"
+alerts = { lag_mode = "${mode}" }
 `);
   const cfg = loadConfig(path);
   cfg.emailAlerts = {
@@ -926,16 +927,32 @@ url = "${upstream}/book"
       const book = monitor.snapshot.services.find(service => service.kind === "blockbook");
       assert.equal(book.probeAvailable, true);
       assert.equal(book.syncTipLag, gap);
+      assert.equal(book.syncTipHeight, gap === undefined ? undefined : height);
       assert.equal(book.availability.windows[0].ratio, 1);
     }
   };
   await poll(16, undefined);
   initialSync = false;
+  if (mode === "stalled") {
+    // The service makes progress near the timeout, even though still behind.
+    height = 96;
+    await poll(15, 4);
+    height = 97;
+  }
   await poll(15, 3);
   assert.deepEqual(sent, []);
   await poll(1, 3);
   assert.match(sent[0].text, /event: OPEN[\s\S]*state: reachable-but-lagging/);
-  height = 100;
-  await poll(2, 0);
-  assert.match(sent[1].text, /event: RECOVERED[\s\S]*state: synced/);
+  if (mode === "stalled") {
+    assert.match(sent[0].text, /with no block height progress/);
+    height = 98;
+    await poll(1, 2);
+    assert.equal(sent.length, 1);
+    await poll(1, 2);
+    assert.match(sent[1].text, /event: RECOVERED[\s\S]*state: syncing[\s\S]*Verified block height progress resumed/);
+  } else {
+    height = 100;
+    await poll(2, 0);
+    assert.match(sent[1].text, /event: RECOVERED[\s\S]*state: synced/);
+  }
 });
